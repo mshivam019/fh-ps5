@@ -1,6 +1,6 @@
 {
   "codegen": {
-    "url": "https://github.com/rexglue/rexglue-sdk/releases/download/nightly-20261002-bd833a2a/rexglue-sdk-0.10.0.24-dev.gbd833a2-win-amd64.zip",
+    "url": "https://github.com/LomoXSoft/AfroSamuraiRecomp/releases/download/rexglue-sdk-bd833a2/rexglue-sdk-0.10.0.24-dev.gbd833a2-win-amd64.zip",
     "sha256": "1e19d7ec9be0d9d7e1a0088a34a33b068d4dea520181e81318528ef3b37627e7",
     "directory": "win-amd64"
   },

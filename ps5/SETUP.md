@@ -1,7 +1,7 @@
 # Forza Horizon: controls and settings
 
 See [INSTALL.md](../INSTALL.md) for current setup, manual copying, optional FTP
-and validation instructions. The setup v1.3.0 update keeps the v0.1.0 app unchanged.
+and validation instructions.
 
 ## Controls
 
@@ -25,4 +25,9 @@ Every connected DualSense drives player 1.
   operations such as save mounts (was 100).
 - `shared_memory_dynamic_vertices = false`: content comparison for rewritten
   vertex data; measured without benefit on this game, kept available.
+- `gpu_split_command_processor = true`: GPU commands decoded on one thread and
+  applied on a second one.
+- `ps5_thread_placement = true`: CPU cores of their own for those threads.
+- `ps5_region_spin_us = 100`: how long a thread tries for the emulator's kernel
+  lock before it sleeps; this removed most of the stutter while driving.
 - `ps5_long_frame_log = false`: per-frame diagnostics in the runtime log.

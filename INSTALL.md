@@ -1,8 +1,11 @@
 # Installing Forza Horizon
 
-Use `PPSA99690.zip` and the newer `Forza-PS5-v0.1.0-setup-v1.3.0.zip`
-from the private v0.1.0 release. The setup update changes desktop preparation only;
-the app and its module interface are unchanged. This repository remains private.
+Use `PPSA99690.zip` and the setup ZIP from the
+[latest release](https://github.com/mshivam019/fh-ps5/releases/latest).
+
+**Updating from v0.1.0:** close the game and replace `eboot.bin` in the installed
+title with the one from the new `PPSA99690.zip`. Game files prepared for v0.1.0,
+saves and your `forza.toml` keep working; you do not need to run setup again.
 
 You need your own **USA Xbox 360 disc 1, base version (4D5309C9); TU4 and DLC are unsupported**. The app ZIP contains no game.
 No M.2 drive, PS5 Upload, or wired network is required by these scripts.
@@ -126,7 +129,7 @@ For compiler failures, retain `build/setup/setup.log`. For controls and runtime
 settings see [SETUP.md](ps5/SETUP.md). Developer checks are documented in
 [the helper tests](ps5/tools/tests/README.md).
 
-## Validation of setup v1.3.0
+## Validation of setup v1.3.0 (v0.1.0 release)
 
 The Windows code generator and compiler are exercised under Wine on Linux with
 real private game inputs. This is not a physical Windows-machine test. File picker

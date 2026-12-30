@@ -17,11 +17,11 @@ generated game code and saves are not distributed with this project.
 - Native homebrew title launched from the PS5 home screen (tested on firmware 9.00).
 - Boots to the title screen, profile, free roam and races, with audio, DualSense
   input and saves, at the original 30 FPS.
-- **Busy scenes still stutter.** The GPU command thread needs more than one
-  frame of CPU in dense scenes (command dispatch, texture and buffer uploads),
-  and the game waits on it. The lock stalls that caused most of the earlier
-  hitching were removed; what remains is ordinary CPU work. Measurements and
-  the next steps are on the development branch (below).
+- **Free roam holds 30 FPS since v0.2.0.** The stutter while the world loads came
+  from the game's threads sleeping and waking on the emulator's kernel lock; they
+  now try for it first. In the last measured drive (one console, firmware 9.00)
+  one frame in 205 seconds reached 50 ms. Short hitches while the game starts
+  and loads remain.
 - PlayStation button prompts are built in but not yet verified on a console.
 - ISO-to-module setup has passed a local end-to-end run. The updated desktop
   packaging adds repeatable folder checks; see [INSTALL.md](INSTALL.md).
@@ -32,7 +32,8 @@ branch (`STATUS.md`, `PLAN.md`).
 
 ## Install
 
-Use the matching app ZIP and **setup v1.3.0** from the private v0.1.0 release.
+Use the app ZIP and the setup ZIP from the latest release. Updating from v0.1.0
+needs only the new app: game files prepared for v0.1.0 keep working.
 On Windows x64, install Python 3.11+ and Git, then run `Setup-Windows.cmd`.
 It downloads the native tools automatically; WSL2 is unnecessary. On Linux, run
 `sh setup.sh`. Choose your ISO and output folder.
@@ -54,8 +55,9 @@ at startup and binds to its runtime (`ps5/module/`). Port-specific changes:
   PC port's SDK patches): sandbox paths, fibers, clocks, guest memory on PS5
   direct memory with 16 KB-page write watches, native display with
   refresh-synchronized frame pacing, background shader compilation, and GPU
-  command-processor and memory-synchronization work: the command thread spins
-  instead of sleeping on the emulator's global lock, batches validity and
+  command-processor and memory-synchronization work: commands are decoded on one
+  thread and applied on a second one, both on CPU cores of their own; every
+  thread tries for the emulator's global lock before sleeping on it; the runtime batches validity and
   protection updates per upload, answers protection queries from tracked state,
   and the virtual filesystem has its own lock.
 - **Game module** (`ps5/module/`): loader, app/module contract, and

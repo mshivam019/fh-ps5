@@ -48,3 +48,8 @@ shared_memory_dynamic_vertices = false
 # Present each frame for whole display refreshes (two at 30 FPS) from a pacing
 # thread, instead of whenever the frame is ready: removes uneven frame times.
 present_frame_pacing = true
+
+# Decode the game's GPU commands on one thread and apply them (register writes,
+# draws, copies, swaps, fences) on a second one, "GPU Recorder". Busy scenes
+# needed more than a frame of CPU on the single thread. false restores it.
+gpu_split_command_processor = true

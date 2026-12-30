@@ -59,6 +59,11 @@ gpu_split_command_processor = true
 # false lets the console place every thread, as before.
 ps5_thread_placement = true
 
-# The game's two main threads (their entry points) get a core each, away from the
-# threads that wake up while the world loads. "" lets them share, as before.
-ps5_core_threads = "825A6320,8255AE10"
+# Guest threads (up to two entry points) that get a core each. The game's two main
+# threads, "825A6320,8255AE10", were tried on December 31: no fewer stutters.
+ps5_core_threads = ""
+
+# Microseconds a thread tries for the emulator's shared kernel lock before it
+# sleeps. While the world loads, the game's main threads spent most of each slow
+# frame sleeping and waking on it. 0 sleeps at once, as before.
+ps5_region_spin_us = 100

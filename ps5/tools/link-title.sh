@@ -70,6 +70,7 @@ if $platform_has_localeconv && [[ " ${radv_link_flags[*]} " != *" --defsym=local
 fi
 "$sdk/bin/prospero-lld" "${radv_linker_script[@]}" --error-limit=0 --gc-sections --eh-frame-hdr --wrap=exit --wrap=_Exit --wrap=_exit --wrap=abort "${radv_link_flags[@]}" \
     --wrap=sceVideoOutOpen --wrap=sceVideoOutClose --wrap=sceVideoOutSubmitFlip \
+    --wrap=_ZNSt3__15mutex4lockEv --wrap=_ZNSt3__115recursive_mutex4lockEv \
     --version-script "$native/app-symbols.map" --exclude-libs=ALL \
     -e _start -o "$work/link/llvm-pie.elf" \
     "$work/link/obj/app_crt.o" "${objects[@]}" \

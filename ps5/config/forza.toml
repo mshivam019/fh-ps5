@@ -58,3 +58,7 @@ gpu_split_command_processor = true
 # submission thread another; the game and all helpers share the other cores.
 # false lets the console place every thread, as before.
 ps5_thread_placement = true
+
+# The game's two main threads (their entry points) get a core each, away from the
+# threads that wake up while the world loads. "" lets them share, as before.
+ps5_core_threads = "825A6320,8255AE10"

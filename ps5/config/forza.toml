@@ -53,3 +53,8 @@ present_frame_pacing = true
 # draws, copies, swaps, fences) on a second one, "GPU Recorder". Busy scenes
 # needed more than a frame of CPU on the single thread. false restores it.
 gpu_split_command_processor = true
+
+# Give "GPU Recorder" a CPU core of its own and "GPU Commands" and the Vulkan
+# submission thread another; the game and all helpers share the other cores.
+# false lets the console place every thread, as before.
+ps5_thread_placement = true

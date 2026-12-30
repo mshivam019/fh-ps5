@@ -1268,6 +1268,72 @@ index 6e5755a4..7e93a53c 100644
    }
  
    // Acquires a deferred lock on the global critical section.
+diff --git a/include/rex/thread_placement.h b/include/rex/thread_placement.h
+new file mode 100644
+index 00000000..74854f95
+--- /dev/null
++++ b/include/rex/thread_placement.h
+@@ -0,0 +1,60 @@
++#pragma once
++// PS5: which logical CPUs the emulator's threads run on, and what each thread ran for.
++// The GPU command threads get cores of their own; every other thread shares the rest.
++#include <cstdint>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace rex::thread {
++
++struct ThreadPlacement {
++  uint64_t recorder = 0;    // "GPU Recorder": a whole core
++  uint64_t commands = 0;    // "GPU Commands": one thread of the next core
++  uint64_t submission = 0;  // "Vulkan Submission": that core's other thread
++  uint64_t general = 0;     // everything else
++  explicit operator bool() const { return general != 0; }
++};
++
++// `available` is the process's own mask; logical CPUs 2n and 2n + 1 share a core. Empty when
++// fewer than three whole cores would be left for the game.
++constexpr ThreadPlacement ChooseThreadPlacement(uint64_t available) {
++  uint64_t cores[32] = {};
++  unsigned count = 0;
++  for (unsigned cpu = 0; cpu < 64; cpu += 2) {
++    const uint64_t core = uint64_t(3) << cpu;
++    if ((available & core) == core) {
++      cores[count++] = core;
++    }
++  }
++  if (count < 5) {
++    return {};
++  }
++  ThreadPlacement placement;
++  placement.recorder = cores[count - 1];
++  placement.commands = cores[count - 2] & ~(cores[count - 2] << 1);
++  placement.submission = cores[count - 2] & ~placement.commands;
++  placement.general = available & ~(cores[count - 1] | cores[count - 2]);
++  return placement;
++}
++
++constexpr uint64_t PlacementFor(const ThreadPlacement& placement, std::string_view name) {
++  // Names are cut to 15 characters.
++  if (name == "GPU Recorder") return placement.recorder;
++  if (name == "GPU Commands") return placement.commands;
++  if (name.starts_with("Vulkan Submiss")) return placement.submission;
++  return placement.general;
++}
++
++#if REX_PLATFORM_PS5
++struct ThreadCpuUse {
++  std::string name;
++  double milliseconds;
++};
++// CPU time since the last call of the threads that used the most in the last full reading,
++// most first. A full reading (`all`) covers every thread and picks those to follow. Empty when
++// the console does not report it or the list is in use. One caller only.
++std::vector<ThreadCpuUse> TakeThreadCpuUse(bool all);
++#endif
++
++}  // namespace rex::thread
 diff --git a/include/rex/ui/graphics_upload_buffer_pool.h b/include/rex/ui/graphics_upload_buffer_pool.h
 index 517513c8..92b250da 100644
 --- a/include/rex/ui/graphics_upload_buffer_pool.h
@@ -2356,7 +2422,7 @@ index b4b885a3..84d4b016 100644
  #include <sys/ioctl.h>
  #include <unistd.h>
 diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
-index 0e66b354..a3c1d0ba 100644
+index 0e66b354..002e08ad 100644
 --- a/src/core/threading_posix.cpp
 +++ b/src/core/threading_posix.cpp
 @@ -1,3 +1,4 @@
@@ -2385,7 +2451,160 @@ index 0e66b354..a3c1d0ba 100644
  #if defined(__APPLE__)
  #include <cstdio>
  
-@@ -176,7 +182,9 @@ void EnableAffinityConfiguration() {}
+@@ -39,6 +45,11 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
+ #include <rex/chrono/chrono_steady_cast.h>
+ #include <rex/logging.h>
+ #include <rex/thread/timer_queue.h>
++#if REX_PLATFORM_PS5
++#include <algorithm>
++#include <rex/cvar.h>
++#include <rex/thread_placement.h>
++#endif
+ 
+ #include <sched.h>
+ 
+@@ -62,8 +73,140 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
+ #define REX_HAS_SIGEV_THREAD_ID 0
+ #endif
+ 
++#if REX_PLATFORM_PS5
++REXCVAR_DEFINE_BOOL(ps5_thread_placement, true, "Kernel",
++                    "Give the GPU command threads CPU cores of their own and keep all other "
++                    "threads off them (read when the GPU threads start)");
++#endif
++
+ namespace rex::thread {
+ 
++#if REX_PLATFORM_PS5
++namespace {
++// The threads made by Thread::Create, for their placement and CPU time. A thread leaves the
++// list from its own exit (a pthread key's destructor), so a listed handle is always valid.
++struct ListedThread {
++  pthread_t handle;
++  std::string name;
++  clockid_t clock;
++  bool has_clock;
++  bool followed;
++  uint64_t last_ns;
++};
++std::mutex listed_mutex;
++std::vector<ListedThread> listed_threads;
++ThreadPlacement thread_placement;  // listed_mutex; empty until the GPU threads start
++bool thread_placement_chosen = false;
++
++uint64_t ClockNanoseconds(const ListedThread& thread) {
++  timespec time{};
++  if (!thread.has_clock || clock_gettime(thread.clock, &time) != 0) {
++    return 0;
++  }
++  return uint64_t(time.tv_sec) * 1000000000u + uint64_t(time.tv_nsec);
++}
++
++void UnlistThread(void*) {
++  const pthread_t self = pthread_self();
++  std::lock_guard<std::mutex> lock(listed_mutex);
++  std::erase_if(listed_threads, [&](const ListedThread& t) { return pthread_equal(t.handle, self); });
++}
++
++void ListCurrentThread() {
++  static const pthread_key_t key = [] {
++    pthread_key_t made{};
++    pthread_key_create(&made, UnlistThread);
++    return made;
++  }();
++  ListedThread thread{pthread_self(), {}, {}, false, false, 0};
++  thread.has_clock = pthread_getcpuclockid(thread.handle, &thread.clock) == 0;
++  std::lock_guard<std::mutex> lock(listed_mutex);
++  // A new thread inherits its creator's CPUs, which may be a GPU thread's.
++  if (thread_placement) {
++    scePthreadSetaffinity(thread.handle, thread_placement.general);
++  }
++  listed_threads.push_back(std::move(thread));
++  pthread_setspecific(key, &listed_threads);
++}
++
++void PlaceNamedThread(pthread_t handle, const std::string& name) {
++  std::lock_guard<std::mutex> lock(listed_mutex);
++  for (ListedThread& thread : listed_threads) {
++    if (pthread_equal(thread.handle, handle)) {
++      thread.name = name;
++    }
++  }
++  if (!thread_placement_chosen && name == "GPU Commands") {
++    // The settings are loaded by now, and this thread still has the process's own CPUs.
++    thread_placement_chosen = true;
++    uint64_t available = 0;
++    const int error = scePthreadGetaffinity(handle, &available);
++    if (REXCVAR_GET(ps5_thread_placement) && !error) {
++      thread_placement = ChooseThreadPlacement(available);
++    }
++    int refused = 0;
++    if (thread_placement) {
++      for (const ListedThread& thread : listed_threads) {
++        refused += scePthreadSetaffinity(thread.handle,
++                                         PlacementFor(thread_placement, thread.name)) != 0;
++      }
++    }
++    REXSYS_INFO("PS5 thread placement: available={:X} error={:X} recorder={:X} commands={:X} "
++                "submission={:X} others={:X} threads={} refused={}",
++                available, uint32_t(error), thread_placement.recorder, thread_placement.commands,
++                thread_placement.submission, thread_placement.general, listed_threads.size(),
++                refused);
++    return;
++  }
++  if (thread_placement) {
++    const uint64_t mask = PlacementFor(thread_placement, name);
++    if (mask != thread_placement.general) {
++      const int error = scePthreadSetaffinity(handle, mask);
++      REXSYS_INFO("PS5 thread placement: {} on {:X} result={:X}", name, mask, uint32_t(error));
++    }
++  }
++}
++}  // namespace
++
++std::vector<ThreadCpuUse> TakeThreadCpuUse(bool all) {
++  constexpr size_t kFollowed = 14;
++  std::vector<ThreadCpuUse> result;
++  std::unique_lock<std::mutex> lock(listed_mutex, std::try_to_lock);
++  if (!lock) {
++    return result;
++  }
++  // Every reading, and those of the threads already followed: only theirs span one frame.
++  std::vector<std::pair<uint64_t, ListedThread*>> used, frame;
++  for (ListedThread& thread : listed_threads) {
++    if (!all && !thread.followed) {
++      continue;
++    }
++    const uint64_t now = ClockNanoseconds(thread);
++    if (!now) {
++      continue;
++    }
++    const uint64_t delta = thread.last_ns && now > thread.last_ns ? now - thread.last_ns : 0;
++    used.emplace_back(delta, &thread);
++    if (thread.followed) {
++      frame.emplace_back(delta, &thread);
++    }
++    thread.last_ns = now;
++  }
++  const auto most = [](auto& a, auto& b) { return a.first > b.first; };
++  std::sort(used.begin(), used.end(), most);
++  std::sort(frame.begin(), frame.end(), most);
++  if (all) {
++    for (size_t i = 0; i < used.size(); ++i) {
++      used[i].second->followed = i < kFollowed;
++    }
++  }
++  for (const auto& [nanoseconds, thread] : frame) {
++    result.push_back({thread->name, double(nanoseconds) / 1000000.0});
++  }
++  return result;
++}
++#endif
++
+ #if REX_PLATFORM_ANDROID
+ // May be null if no dynamically loaded functions are required.
+ static void* android_libc_;
+@@ -176,7 +319,9 @@ void EnableAffinityConfiguration() {}
  // uint64_t ticks() { return mach_absolute_time(); }
  
  uint32_t current_thread_system_id() {
@@ -2396,7 +2615,7 @@ index 0e66b354..a3c1d0ba 100644
    return static_cast<uint32_t>(pthread_mach_thread_np(pthread_self()));
  #else
    return static_cast<uint32_t>(syscall(SYS_gettid));
-@@ -689,23 +697,49 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -689,23 +834,49 @@ class PosixCondition<Thread> : public PosixConditionBase {
      pthread_attr_t attr;
      if (pthread_attr_init(&attr) != 0)
        return false;
@@ -2451,7 +2670,7 @@ index 0e66b354..a3c1d0ba 100644
        pthread_attr_destroy(&attr);
        return false;
      }
-@@ -744,7 +778,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -744,7 +915,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
      auto result = std::array<char, 17>{'\0'};
      std::unique_lock<std::mutex> lock(state_mutex_);
      if (state_ != State::kUninitialized && state_ != State::kFinished) {
@@ -2462,7 +2681,7 @@ index 0e66b354..a3c1d0ba 100644
        // pthread_getname_np was added in API 26 - below that, store the name in
        // this object, which may be only modified through Xenia threading, but
        // should be enough in most cases.
-@@ -769,7 +805,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -769,7 +942,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
      WaitStarted();
      std::unique_lock<std::mutex> lock(state_mutex_);
      if (state_ != State::kUninitialized && state_ != State::kFinished) {
@@ -2473,7 +2692,7 @@ index 0e66b354..a3c1d0ba 100644
        // macOS pthread_setname_np() only names the calling thread.
        if (pthread_equal(thread_, pthread_self())) {
          pthread_setname_np(std::string(name).c_str());
-@@ -794,7 +832,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -794,15 +969,27 @@ class PosixCondition<Thread> : public PosixConditionBase {
    }
  #endif
  
@@ -2486,8 +2705,10 @@ index 0e66b354..a3c1d0ba 100644
    uint32_t system_id() const { return static_cast<uint32_t>(pthread_mach_thread_np(thread_)); }
  #else
    uint32_t system_id() const { return static_cast<uint32_t>(thread_); }
-@@ -802,7 +844,13 @@ class PosixCondition<Thread> : public PosixConditionBase {
+ #endif
  
++  pthread_t native_thread() const { return thread_; }
++
    uint64_t affinity_mask() {
      WaitStarted();
 -#if defined(__APPLE__)
@@ -2501,7 +2722,7 @@ index 0e66b354..a3c1d0ba 100644
      // macOS doesn't expose Linux-style pthread affinity masks; report every
      // logical processor as available.
      auto cpu_count = std::min<uint32_t>(logical_processor_count(), 64);
-@@ -833,7 +881,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -833,7 +1020,11 @@ class PosixCondition<Thread> : public PosixConditionBase {
  
    void set_affinity_mask(uint64_t mask) {
      WaitStarted();
@@ -2514,7 +2735,7 @@ index 0e66b354..a3c1d0ba 100644
      // macOS doesn't expose Linux-style pthread affinity masks; keep this a
      // no-op so higher layers can build and run.
      (void)mask;
-@@ -906,7 +958,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -906,7 +1097,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
        return;
      }
  
@@ -2523,7 +2744,7 @@ index 0e66b354..a3c1d0ba 100644
      // macOS has no sigqueue/pthread_sigqueue; pthread_kill delivers the signal
      // without the sigval payload.
      int result = pthread_kill(thread_, GetSystemSignal(SignalType::kThreadUserCallback));
-@@ -959,6 +1011,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -959,6 +1150,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
      if (out_previous_suspend_count) {
        *out_previous_suspend_count = suspend_count_;
      }
@@ -2533,7 +2754,7 @@ index 0e66b354..a3c1d0ba 100644
      --suspend_count_;
      if (suspend_count_ == 0 && state_ == State::kSuspended) {
        state_ = State::kRunning;
-@@ -1081,6 +1136,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+@@ -1081,6 +1275,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
    mutable std::condition_variable state_signal_;
    std::deque<std::function<void()>> user_callbacks_;
    std::atomic<bool> has_pending_user_callbacks_{false};
@@ -2543,7 +2764,27 @@ index 0e66b354..a3c1d0ba 100644
  #if REX_PLATFORM_ANDROID
    // Name accessible via name() on Android before API 26 which added
    // pthread_getname_np.
-@@ -1475,6 +1533,9 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+@@ -1407,6 +1604,9 @@ class PosixThread : public PosixConditionHandle<Thread> {
+       name = name.substr(0, 15);
+     }
+     handle_.set_name(name);
++#if REX_PLATFORM_PS5
++    PlaceNamedThread(handle_.native_thread(), name);
++#endif
+   }
+ 
+   uint32_t system_id() const override { return handle_.system_id(); }
+@@ -1455,6 +1655,9 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+ 
+   current_thread_ = thread;
+   current_thread_condition_ = &thread->handle_;
++#if REX_PLATFORM_PS5
++  ListCurrentThread();
++#endif
+   {
+     std::unique_lock<std::mutex> lock(thread->handle_.state_mutex_);
+     thread->handle_.state_ = create_suspended ? State::kSuspended : State::kRunning;
+@@ -1475,6 +1678,9 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
                                         [thread] { return thread->handle_.suspend_count_ == 0; });
    }
  
@@ -2553,7 +2794,7 @@ index 0e66b354..a3c1d0ba 100644
    start_routine();
  
    {
-@@ -1547,7 +1608,11 @@ void Thread::Exit(int exit_code) {
+@@ -1547,7 +1753,11 @@ void Thread::Exit(int exit_code) {
  }
  
  void set_current_thread_name(const std::string_view name) {
@@ -5406,7 +5647,7 @@ index 25fca71f..7969a0fc 100644
  
    return std::make_pair(page_first << page_size_log2_, (page_last - page_first + 1)
 diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
-index 24abe85a..8fa6ad5d 100644
+index 24abe85a..9928b58a 100644
 --- a/src/graphics/vulkan/command_processor.cpp
 +++ b/src/graphics/vulkan/command_processor.cpp
 @@ -1,3 +1,4 @@
@@ -5436,15 +5677,16 @@ index 24abe85a..8fa6ad5d 100644
  #include <utility>
  #include <vector>
  
-@@ -32,6 +38,7 @@
+@@ -32,6 +38,8 @@
  #include <rex/math.h>
  #include <rex/graphics/util/draw.h>
  #include <rex/graphics/flags.h>
 +#include <rex/graphics/frame_work_stats.h>
++#include <rex/thread_placement.h>
  #include <rex/graphics/pipeline/shader/shader.h>
  #include <rex/graphics/pipeline/shader/spirv_translator.h>
  #include <rex/graphics/registers.h>
-@@ -43,6 +50,7 @@
+@@ -43,6 +51,7 @@
  #include <rex/graphics/xenos.h>
  #include <rex/kernel/xboxkrnl/video.h>
  #include <rex/types.h>
@@ -5452,7 +5694,7 @@ index 24abe85a..8fa6ad5d 100644
  #include <rex/memory/utils.h>
  #include <rex/ui/flags.h>
  #include <rex/ui/vulkan/presenter.h>
-@@ -77,15 +85,169 @@ REXCVAR_DEFINE_BOOL(vulkan_hoist_shared_memory_uploads, true, "GPU/Vulkan",
+@@ -77,15 +86,202 @@ REXCVAR_DEFINE_BOOL(vulkan_hoist_shared_memory_uploads, true, "GPU/Vulkan",
                      "pages, instead of ending the render pass for every upload")
      .lifecycle(rex::cvar::Lifecycle::kHotReload);
  
@@ -5503,6 +5745,9 @@ index 24abe85a..8fa6ad5d 100644
 +  uint32_t frames = 0, slow = 0;
 +};
 +FrameWorkLog frame_work_log;
++#if REX_PLATFORM_PS5
++std::vector<rex::thread::ThreadCpuUse> frame_threads_last;  // the last frame of 50 ms or less
++#endif
 +uint64_t frame_work_sync_last[3] = {};  // protect, fault, lock wait: the window log resets them
 +
 +double ThreadCpuMilliseconds() {
@@ -5524,6 +5769,19 @@ index 24abe85a..8fa6ad5d 100644
 +      part[kFrameRingIdle] * scale, part[kFrameRecorderWait] * scale,
 +      part[kFrameMemoryWait] * scale, part[kFrameProtect] * scale, part[kFrameFault] * scale);
 +}
++
++#if REX_PLATFORM_PS5
++std::string ThreadUseText(const std::vector<rex::thread::ThreadCpuUse>& used) {
++  std::string text;
++  for (const auto& thread : used) {
++    if (thread.milliseconds >= 0.5) {
++      text += fmt::format(" {}={:.1f}", thread.name.empty() ? "?" : thread.name,
++                          thread.milliseconds);
++    }
++  }
++  return text.empty() ? " none" : text;
++}
++#endif
 +
 +void LogFrameWork(double gap_ms) {
 +  static uint64_t cycles_last = rex::memory::SyncCycles();
@@ -5555,6 +5813,11 @@ index 24abe85a..8fa6ad5d 100644
 +  cpu_last = cpu_now;
 +
 +  FrameWorkLog& log = frame_work_log;
++#if REX_PLATFORM_PS5
++  // A full reading twice a second keeps the followed threads current.
++  static uint32_t frame_count = 0;
++  const auto used = rex::thread::TakeThreadCpuUse(frame_count++ % 15 == 0);
++#endif
 +  ++log.frames;
 +  log.gap += gap_ms;
 +  for (int i = 0; i < kFramePartCount; ++i) {
@@ -5568,8 +5831,16 @@ index 24abe85a..8fa6ad5d 100644
 +    }
 +    if (log.slow <= 12) {
 +      REXGPU_INFO("PS5 slow frame: {}", FrameWorkText(gap_ms, part, 1.0));
++#if REX_PLATFORM_PS5
++      REXGPU_INFO("PS5 slow frame threads (CPU ms):{}", ThreadUseText(used));
++#endif
 +    }
 +  }
++#if REX_PLATFORM_PS5
++  if (gap_ms <= 50 && !used.empty()) {
++    frame_threads_last = used;
++  }
++#endif
 +}
 +
 +// Called once the window's log has reset the memory synchronization counters.
@@ -5579,6 +5850,10 @@ index 24abe85a..8fa6ad5d 100644
 +    REXGPU_INFO("PS5 frame work: frames={} average {}", log.frames,
 +                FrameWorkText(log.gap, log.sum, 1.0 / log.frames));
 +  }
++#if REX_PLATFORM_PS5
++  // One ordinary frame for comparison.
++  REXGPU_INFO("PS5 frame threads (CPU ms):{}", ThreadUseText(frame_threads_last));
++#endif
 +  if (log.slow) {
 +    REXGPU_INFO("PS5 frame work: slow={} average {}", log.slow,
 +                FrameWorkText(log.slow_gap, log.slow_sum, 1.0 / log.slow));
@@ -5622,7 +5897,7 @@ index 24abe85a..8fa6ad5d 100644
  // glslang default built-in resource limits.
  constexpr TBuiltInResource kGlslangDefaultTBuiltInResource = {
      /* .maxLights = */ 32,
-@@ -510,9 +672,15 @@ void main() {
+@@ -510,9 +706,15 @@ void main() {
  
  bool CompileGlslToSpirvInternal(EShLanguage stage, std::string_view source,
                                  std::vector<uint32_t>& spirv_out, std::string& error_out) {
@@ -5638,7 +5913,7 @@ index 24abe85a..8fa6ad5d 100644
    const char* source_c_str = source.data();
    glslang::TShader shader(stage);
    shader.setStrings(&source_c_str, 1);
-@@ -520,6 +688,9 @@ bool CompileGlslToSpirvInternal(EShLanguage stage, std::string_view source,
+@@ -520,6 +722,9 @@ bool CompileGlslToSpirvInternal(EShLanguage stage, std::string_view source,
    shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_0);
    shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_0);
  
@@ -5648,7 +5923,7 @@ index 24abe85a..8fa6ad5d 100644
    EShMessages messages = EShMessages(EShMsgSpvRules | EShMsgVulkanRules);
    if (!shader.parse(&kGlslangDefaultTBuiltInResource, 450, false, messages)) {
      error_out = "glslang shader parse failed";
-@@ -531,6 +702,9 @@ bool CompileGlslToSpirvInternal(EShLanguage stage, std::string_view source,
+@@ -531,6 +736,9 @@ bool CompileGlslToSpirvInternal(EShLanguage stage, std::string_view source,
      return false;
    }
  
@@ -5658,7 +5933,7 @@ index 24abe85a..8fa6ad5d 100644
    glslang::TProgram program;
    program.addShader(&shader);
    if (!program.link(messages)) {
-@@ -549,6 +723,9 @@ bool CompileGlslToSpirvInternal(EShLanguage stage, std::string_view source,
+@@ -549,6 +757,9 @@ bool CompileGlslToSpirvInternal(EShLanguage stage, std::string_view source,
      return false;
    }
  
@@ -5668,7 +5943,7 @@ index 24abe85a..8fa6ad5d 100644
    glslang::SpvOptions spv_options = {};
    spv_options.disableOptimizer = true;
    spv_options.optimizeSize = false;
-@@ -580,6 +757,10 @@ const VkDescriptorPoolSize VulkanCommandProcessor::kDescriptorPoolSizeUniformBuf
+@@ -580,6 +791,10 @@ const VkDescriptorPoolSize VulkanCommandProcessor::kDescriptorPoolSizeUniformBuf
      VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
      SpirvShaderTranslator::kConstantBufferCount* kLinkedTypeDescriptorPoolSetCount};
  
@@ -5679,7 +5954,7 @@ index 24abe85a..8fa6ad5d 100644
  const VkDescriptorPoolSize VulkanCommandProcessor::kDescriptorPoolSizeStorageBuffer = {
      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * kLinkedTypeDescriptorPoolSetCount};
  
-@@ -597,6 +778,10 @@ VulkanCommandProcessor::VulkanCommandProcessor(VulkanGraphicsSystem* graphics_sy
+@@ -597,6 +812,10 @@ VulkanCommandProcessor::VulkanCommandProcessor(VulkanGraphicsSystem* graphics_sy
            static_cast<const ui::vulkan::VulkanProvider*>(graphics_system->provider())
                ->vulkan_device(),
            &kDescriptorPoolSizeUniformBuffer, 1, kLinkedTypeDescriptorPoolSetCount),
@@ -5690,7 +5965,7 @@ index 24abe85a..8fa6ad5d 100644
        transient_descriptor_allocator_storage_buffer_(
            static_cast<const ui::vulkan::VulkanProvider*>(graphics_system->provider())
                ->vulkan_device(),
-@@ -607,6 +792,8 @@ VulkanCommandProcessor::VulkanCommandProcessor(VulkanGraphicsSystem* graphics_sy
+@@ -607,6 +826,8 @@ VulkanCommandProcessor::VulkanCommandProcessor(VulkanGraphicsSystem* graphics_sy
            kDescriptorPoolSizeTextures, uint32_t(rex::countof(kDescriptorPoolSizeTextures)),
            kLinkedTypeDescriptorPoolSetCount) {
    legacy_readback_memexport_cvar_name_ = "vulkan_readback_memexport";
@@ -5699,7 +5974,7 @@ index 24abe85a..8fa6ad5d 100644
  }
  
  VulkanCommandProcessor::~VulkanCommandProcessor() = default;
-@@ -931,7 +1118,7 @@ bool VulkanCommandProcessor::SetupContext() {
+@@ -931,7 +1152,7 @@ bool VulkanCommandProcessor::SetupContext() {
    for (uint32_t i = 0; i < SpirvShaderTranslator::kConstantBufferCount; ++i) {
      VkDescriptorSetLayoutBinding& constants_binding = descriptor_set_layout_bindings_constants[i];
      constants_binding.binding = i;
@@ -5708,7 +5983,7 @@ index 24abe85a..8fa6ad5d 100644
      constants_binding.descriptorCount = 1;
      constants_binding.pImmutableSamplers = nullptr;
    }
-@@ -1133,6 +1320,9 @@ bool VulkanCommandProcessor::SetupContext() {
+@@ -1133,6 +1354,9 @@ bool VulkanCommandProcessor::SetupContext() {
      return false;
    }
  
@@ -5718,7 +5993,7 @@ index 24abe85a..8fa6ad5d 100644
    // Shared memory and EDRAM common bindings.
    VkDescriptorPoolSize descriptor_pool_sizes[1];
    descriptor_pool_sizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-@@ -1208,6 +1398,9 @@ bool VulkanCommandProcessor::SetupContext() {
+@@ -1208,6 +1432,9 @@ bool VulkanCommandProcessor::SetupContext() {
    dfn.vkUpdateDescriptorSets(device, 1 + uint32_t(edram_fragment_shader_interlock),
                               write_descriptor_sets, 0, nullptr);
  
@@ -5728,7 +6003,7 @@ index 24abe85a..8fa6ad5d 100644
    // Swap objects.
  
    // Gamma ramp, either device-local and host-visible at once, or separate
-@@ -1665,6 +1858,9 @@ bool VulkanCommandProcessor::SetupContext() {
+@@ -1665,6 +1892,9 @@ bool VulkanCommandProcessor::SetupContext() {
      return false;
    }
  
@@ -5738,7 +6013,7 @@ index 24abe85a..8fa6ad5d 100644
    // Gamma ramp application pipeline.
    // Using a graphics pipeline, not a compute one, because storage image support
    // is optional for VK_FORMAT_A2B10G10R10_UNORM_PACK32.
-@@ -1877,6 +2073,9 @@ bool VulkanCommandProcessor::SetupContext() {
+@@ -1877,6 +2107,9 @@ bool VulkanCommandProcessor::SetupContext() {
      return false;
    }
  
@@ -5748,7 +6023,7 @@ index 24abe85a..8fa6ad5d 100644
    // Gamma ramp application compute pipelines.
    swap_apply_gamma_compute_256_entry_table_pipeline_ = ui::vulkan::util::CreateComputePipeline(
        vulkan_device, swap_apply_gamma_compute_pipeline_layout_, shaders::apply_gamma_table_cs,
-@@ -1940,6 +2139,9 @@ bool VulkanCommandProcessor::SetupContext() {
+@@ -1940,6 +2173,9 @@ bool VulkanCommandProcessor::SetupContext() {
                                      "swap gamma PWL FXAA-luma compute red/blue fallback");
    }
  
@@ -5758,7 +6033,7 @@ index 24abe85a..8fa6ad5d 100644
    // FXAA compute pipelines, compiled to SPIR-V at runtime.
    std::vector<uint32_t> swap_fxaa_spirv;
    std::string swap_fxaa_compile_error;
-@@ -1999,6 +2201,9 @@ bool VulkanCommandProcessor::SetupContext() {
+@@ -1999,6 +2235,9 @@ bool VulkanCommandProcessor::SetupContext() {
  
    occlusion_query_resources_available_ = InitializeOcclusionQueryResources();
  
@@ -5768,7 +6043,7 @@ index 24abe85a..8fa6ad5d 100644
    // Just not to expose uninitialized memory.
    std::memset(&system_constants_, 0, sizeof(system_constants_));
  
-@@ -2392,11 +2597,91 @@ void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
+@@ -2392,11 +2631,91 @@ void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
    }
  }
  
@@ -5860,7 +6135,7 @@ index 24abe85a..8fa6ad5d 100644
    uint32_t end_index = start_index + num_registers - 1;
  
    auto range_has_any_constant_usage = [](const uint64_t* usage_map, uint32_t first_constant,
-@@ -2427,7 +2712,7 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
+@@ -2427,7 +2746,7 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
  
    if (start_index >= XE_GPU_REG_SHADER_CONSTANT_000_X &&
        end_index <= XE_GPU_REG_SHADER_CONSTANT_511_W) {
@@ -5869,7 +6144,7 @@ index 24abe85a..8fa6ad5d 100644
      if (frame_open_) {
        uint32_t first_float_constant = (start_index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
        uint32_t last_float_constant = (end_index - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;
-@@ -2455,7 +2740,7 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
+@@ -2455,7 +2774,7 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
  
    if (start_index >= XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&
        end_index <= XE_GPU_REG_SHADER_CONSTANT_LOOP_31) {
@@ -5878,7 +6153,7 @@ index 24abe85a..8fa6ad5d 100644
      current_constant_buffers_up_to_date_ &=
          ~(UINT32_C(1) << SpirvShaderTranslator::kConstantBufferBoolLoop);
      return;
-@@ -2470,7 +2755,7 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
+@@ -2470,7 +2789,7 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
      uint32_t* values = register_file_->values + start_index;
      uint32_t first_changed = UINT32_MAX, last_changed = 0;
      for (uint32_t i = 0; i < num_registers; ++i) {
@@ -5887,7 +6162,7 @@ index 24abe85a..8fa6ad5d 100644
        if (values[i] != value) {
          values[i] = value;
          if (first_changed == UINT32_MAX) {
-@@ -2524,12 +2809,20 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
+@@ -2524,12 +2843,20 @@ void VulkanCommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_
        }
      }
      part_end = std::min(part_end, range_end);
@@ -5911,7 +6186,7 @@ index 24abe85a..8fa6ad5d 100644
        }
      }
      index = part_end;
-@@ -2561,6 +2854,12 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
+@@ -2561,6 +2888,12 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
  
  void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                         uint32_t frontbuffer_height) {
@@ -5924,7 +6199,7 @@ index 24abe85a..8fa6ad5d 100644
    SCOPE_profile_cpu_f("gpu");
    vertex_buffers_in_sync_[0] = 0;
    vertex_buffers_in_sync_[1] = 0;
-@@ -2582,6 +2881,96 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+@@ -2582,6 +2915,96 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
    bool skip_present_due_async_placeholder = REXCVAR_GET(async_shader_compilation) &&
                                              REXCVAR_GET(vulkan_async_skip_incomplete_frames) &&
                                              frame_used_async_placeholder_pipeline_;
@@ -6021,7 +6296,7 @@ index 24abe85a..8fa6ad5d 100644
    if (skip_present_due_async_placeholder) {
      static bool skipped_incomplete_frame_logged = false;
      if (!skipped_incomplete_frame_logged) {
-@@ -3950,6 +4339,9 @@ Shader* VulkanCommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32
+@@ -3950,6 +4373,9 @@ Shader* VulkanCommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32
  bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
                                         IndexBufferInfo* index_buffer_info,
                                         bool major_mode_explicit) {
@@ -6031,7 +6306,7 @@ index 24abe85a..8fa6ad5d 100644
  #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
    SCOPE_profile_cpu_f("gpu");
  #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
-@@ -4068,7 +4460,17 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+@@ -4068,7 +4494,17 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
      }
  
      // Process primitives.
@@ -6050,7 +6325,7 @@ index 24abe85a..8fa6ad5d 100644
        return draw_fail("primitive_processing");
      }
      if (!primitive_processing_result.host_draw_vertex_count) {
-@@ -4106,6 +4508,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+@@ -4106,6 +4542,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
                                                     ps_param_gen_pos, normalized_depth_control)
                                               : SpirvShaderTranslator::Modification(0);
  
@@ -6061,7 +6336,7 @@ index 24abe85a..8fa6ad5d 100644
      // Translate the shaders now to obtain the sampler bindings.
      vertex_shader_translation = static_cast<VulkanShader::VulkanTranslation*>(
          vertex_shader->GetOrCreateTranslation(vertex_shader_modification.value));
-@@ -4117,6 +4523,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+@@ -4117,6 +4557,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
                                                    pixel_shader_translation)) {
        return draw_fail("shader_translation");
      }
@@ -6069,7 +6344,7 @@ index 24abe85a..8fa6ad5d 100644
  
      // Obtain the samplers. Note that the bindings don't depend on the shader
      // modification, so if on the second iteration of this loop it becomes
-@@ -4127,6 +4534,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+@@ -4127,6 +4568,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
      // submission.
      uint32_t samplers_overflowed_count = 0;
      for (uint32_t j = 0; j < 2; ++j) {
@@ -6079,7 +6354,7 @@ index 24abe85a..8fa6ad5d 100644
        std::vector<std::pair<VulkanTextureCache::SamplerParameters, VkSampler>>& shader_samplers =
            j ? current_samplers_pixel_ : current_samplers_vertex_;
        if (!i) {
-@@ -4195,12 +4605,29 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+@@ -4195,12 +4639,29 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
    uint32_t used_texture_mask =
        vertex_shader->GetUsedTextureMaskAfterTranslation() |
        (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
@@ -6111,7 +6386,7 @@ index 24abe85a..8fa6ad5d 100644
      return draw_fail("render_target_update");
    }
  
-@@ -4209,11 +4636,18 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+@@ -4209,11 +4670,18 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
    // textures.
    VkPipeline pipeline;
    void* pipeline_handle = nullptr;
@@ -6135,7 +6410,7 @@ index 24abe85a..8fa6ad5d 100644
      return draw_fail("configure_pipeline");
    }
    bool pipeline_is_placeholder = false;
-@@ -4254,6 +4688,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+@@ -4254,6 +4722,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
          descriptor_sets_kept = std::min(
              descriptor_sets_kept, uint32_t(SpirvShaderTranslator::kDescriptorSetTexturesPixel));
        }
@@ -6144,7 +6419,7 @@ index 24abe85a..8fa6ad5d 100644
      } else {
        // No or unknown pipeline layout previously bound - all bindings are in an
        // indeterminate state.
-@@ -4285,6 +4721,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+@@ -4285,6 +4755,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
    // life. Or even disregard the viewport bounds range in the fragment shader
    // interlocks case completely - apply the viewport and the scissor offset
    // directly to pixel address and to things like ps_param_gen.
@@ -6155,7 +6430,7 @@ index 24abe85a..8fa6ad5d 100644
    draw_util::GetHostViewportInfo(
        regs, draw_resolution_scale_x, draw_resolution_scale_y, false,
        device_properties.maxViewportDimensions[0], device_properties.maxViewportDimensions[1], true,
-@@ -4294,6 +4734,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+@@ -4294,6 +4768,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
  
    // Update dynamic graphics pipeline state.
    UpdateDynamicState(viewport_info, primitive_polygonal, normalized_depth_control);
@@ -6163,7 +6438,7 @@ index 24abe85a..8fa6ad5d 100644
  
    auto vgt_draw_initiator = regs.Get<reg::VGT_DRAW_INITIATOR>();
  
-@@ -4327,26 +4768,57 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+@@ -4327,26 +4802,57 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
    }
  
    // Update system constants before uploading them.
@@ -6226,7 +6501,7 @@ index 24abe85a..8fa6ad5d 100644
          continue;
        }
        xenos::xe_gpu_vertex_fetch_t vfetch_constant = regs.GetVertexFetch(vfetch_index);
-@@ -4370,22 +4842,36 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+@@ -4370,22 +4876,36 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
            return false;
        }
        VertexBufferState& state = vertex_buffer_states_[vfetch_index];
@@ -6251,8 +6526,8 @@ index 24abe85a..8fa6ad5d 100644
 +      vertex_buffers_in_sync_[vfetch_index >> 6] &= ~vfetch_bit;
 +      vertex_ranges[vertex_range_count] = {vfetch_constant.address << 2, vfetch_constant.size << 2};
 +      vertex_range_fetches[vertex_range_count++] = vfetch_index;
-+    }
-+  }
+     }
+   }
 +  // All streams are consumed by the same draw. Merge overlapping and adjacent
 +  // requests before uploading so they share page validation, write-watch setup
 +  // and transfer barriers. Publish residency only after the whole batch succeeds.
@@ -6268,13 +6543,13 @@ index 24abe85a..8fa6ad5d 100644
 +    if (!shared_memory_->NeedsVertexContentCheck(vertex_ranges[range].first,
 +                                                 vertex_ranges[range].second)) {
 +      vertex_buffers_in_sync_[fetch >> 6] |= uint64_t(1) << (fetch & 63);
-     }
-   }
++    }
++  }
 +  }
  
    // Synchronize the memory pages backing memory scatter export streams, and
    // calculate the range that includes the streams for the buffer barrier.
-@@ -4555,8 +5041,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+@@ -4555,8 +5075,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
      shared_memory_->RangeWrittenByGpu(0, SharedMemory::kBufferSize);
    }
  
@@ -6286,7 +6561,7 @@ index 24abe85a..8fa6ad5d 100644
      uint32_t memexport_total_size = 0;
      for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
        memexport_total_size += memexport_range.size_bytes;
-@@ -4651,6 +5138,9 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_
+@@ -4651,6 +5172,9 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFullPath(uint32_t total_
  }
  
  bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_size) {
@@ -6296,7 +6571,7 @@ index 24abe85a..8fa6ad5d 100644
    if (!total_size || memexport_ranges_.empty()) {
      return true;
    }
-@@ -4771,6 +5261,9 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_
+@@ -4771,6 +5295,9 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_
  }
  
  bool VulkanCommandProcessor::IssueCopy() {
@@ -6306,7 +6581,7 @@ index 24abe85a..8fa6ad5d 100644
  #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
    SCOPE_profile_cpu_f("gpu");
  #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
-@@ -4780,7 +5273,7 @@ bool VulkanCommandProcessor::IssueCopy() {
+@@ -4780,7 +5307,7 @@ bool VulkanCommandProcessor::IssueCopy() {
    }
  
    ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve));
@@ -6315,7 +6590,7 @@ index 24abe85a..8fa6ad5d 100644
      uint32_t written_address, written_length;
      return render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
                                           written_address, written_length);
-@@ -4810,7 +5303,23 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+@@ -4810,7 +5337,23 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
  
    ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(vulkan_readback_resolve));
    if (readback_mode == ReadbackResolveMode::kDisabled) {
@@ -6340,7 +6615,7 @@ index 24abe85a..8fa6ad5d 100644
    }
  
    auto ensure_readback_slot = [&](ReadbackBuffer& readback, uint32_t index, uint32_t size) -> bool {
-@@ -5334,6 +5843,14 @@ void VulkanCommandProcessor::WriteGuestOcclusionResult(uint32_t sample_count_add
+@@ -5334,6 +5877,14 @@ void VulkanCommandProcessor::WriteGuestOcclusionResult(uint32_t sample_count_add
  }
  
  void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_submission) {
@@ -6355,7 +6630,7 @@ index 24abe85a..8fa6ad5d 100644
    // Only report once, no need to retry a wait that won't succeed anyway.
    if (device_lost_) {
      return;
-@@ -5357,6 +5874,7 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
+@@ -5357,6 +5908,7 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
    if (submission_thread_) {
      // Only the fences of submissions the thread has submitted can be waited for.
      if (await_submission > submission_completed_) {
@@ -6363,7 +6638,7 @@ index 24abe85a..8fa6ad5d 100644
        AwaitSubmissionThread(await_submission);
      }
      if (submission_thread_failed_.load(std::memory_order_acquire)) {
-@@ -5376,13 +5894,14 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
+@@ -5376,13 +5928,14 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
    }
    if (await_submission > submission_completed_) {
      // Await in a blocking way if requested.
@@ -6384,7 +6659,7 @@ index 24abe85a..8fa6ad5d 100644
      if (wait_result == VK_SUCCESS) {
        fences_awaited += await_submission - submission_completed_;
      } else {
-@@ -5397,7 +5916,7 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
+@@ -5397,7 +5950,7 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
    // that for simplicity.
    while (fences_awaited < fences_total) {
      VkResult fence_status =
@@ -6393,7 +6668,7 @@ index 24abe85a..8fa6ad5d 100644
      if (fence_status != VK_SUCCESS) {
        if (fence_status == VK_ERROR_DEVICE_LOST) {
          device_lost_ = true;
-@@ -5575,6 +6094,9 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+@@ -5575,6 +6128,9 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
  
    if (is_opening_frame) {
      frame_open_ = true;
@@ -6403,7 +6678,7 @@ index 24abe85a..8fa6ad5d 100644
      frame_used_async_placeholder_pipeline_ = false;
  
      // Reset bindings that depend on transient data.
-@@ -5641,6 +6163,16 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+@@ -5641,6 +6197,16 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
  }
  
  bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
@@ -6420,7 +6695,7 @@ index 24abe85a..8fa6ad5d 100644
    const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
    const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
    const VkDevice device = vulkan_device->device();
-@@ -5885,6 +6417,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+@@ -5885,6 +6451,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
    if (is_closing_frame) {
      if (REXCVAR_GET(clear_memory_page_state) && shared_memory_) {
        shared_memory_->SetSystemPageBlocksValidWithGpuDataWritten();
@@ -6429,7 +6704,7 @@ index 24abe85a..8fa6ad5d 100644
      }
      frame_open_ = false;
      // Submission already closed now, so minus 1.
-@@ -5926,6 +6460,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+@@ -5926,6 +6494,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
    return true;
  }
  
@@ -6437,7 +6712,7 @@ index 24abe85a..8fa6ad5d 100644
  void VulkanCommandProcessor::ClearTransientDescriptorPools() {
    texture_transient_descriptor_sets_free_.clear();
    texture_transient_descriptor_sets_used_.clear();
-@@ -5940,6 +6475,7 @@ void VulkanCommandProcessor::ClearTransientDescriptorPools() {
+@@ -5940,6 +6509,7 @@ void VulkanCommandProcessor::ClearTransientDescriptorPools() {
    single_transient_descriptors_used_.clear();
    transient_descriptor_allocator_storage_buffer_.Reset();
    transient_descriptor_allocator_uniform_buffer_.Reset();
@@ -6445,7 +6720,7 @@ index 24abe85a..8fa6ad5d 100644
  }
  
  void VulkanCommandProcessor::SplitPendingBarrier() {
-@@ -6797,6 +7333,23 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
+@@ -6797,6 +7367,23 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
    }
  }
  
@@ -6469,7 +6744,7 @@ index 24abe85a..8fa6ad5d 100644
  bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
                                              const VulkanShader* pixel_shader) {
  #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
-@@ -6804,6 +7357,9 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+@@ -6804,6 +7391,9 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
  #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
  
    const RegisterFile& regs = *register_file_;
@@ -6479,7 +6754,7 @@ index 24abe85a..8fa6ad5d 100644
  
    const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
    const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
-@@ -6857,6 +7413,9 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+@@ -6857,6 +7447,9 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
        (UINT32_C(1) << SpirvShaderTranslator::kConstantBufferCount) - 1;
    assert_zero(current_constant_buffers_up_to_date_ & ~kAllConstantBuffersMask);
    if ((current_constant_buffers_up_to_date_ & kAllConstantBuffersMask) != kAllConstantBuffersMask) {
@@ -6489,7 +6764,7 @@ index 24abe85a..8fa6ad5d 100644
      current_graphics_descriptor_set_values_up_to_date_ &=
          ~(UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants);
      size_t uniform_buffer_alignment =
-@@ -6896,18 +7455,8 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+@@ -6896,18 +7489,8 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
          return false;
        }
        buffer_info.range = VkDeviceSize(float_constants_size);
@@ -6510,7 +6785,7 @@ index 24abe85a..8fa6ad5d 100644
        current_constant_buffers_up_to_date_ |= UINT32_C(1)
                                                << SpirvShaderTranslator::kConstantBufferFloatVertex;
      }
-@@ -6925,18 +7474,8 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+@@ -6925,18 +7508,8 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
          return false;
        }
        buffer_info.range = VkDeviceSize(float_constants_size);
@@ -6531,7 +6806,7 @@ index 24abe85a..8fa6ad5d 100644
        current_constant_buffers_up_to_date_ |= UINT32_C(1)
                                                << SpirvShaderTranslator::kConstantBufferFloatPixel;
      }
-@@ -6976,6 +7515,34 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+@@ -6976,6 +7549,34 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
      }
    }
  
@@ -6566,7 +6841,7 @@ index 24abe85a..8fa6ad5d 100644
    // Textures and samplers.
    const std::vector<VulkanShader::SamplerBinding>& samplers_vertex =
        vertex_shader->GetSamplerBindingsAfterTranslation();
-@@ -6997,10 +7564,36 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+@@ -6997,10 +7598,36 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
      sampler_count_pixel = 0;
      texture_count_pixel = 0;
    }
@@ -6607,7 +6882,7 @@ index 24abe85a..8fa6ad5d 100644
  
    // Make sure new descriptor sets are bound to the command buffer.
  
-@@ -7062,6 +7655,30 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+@@ -7062,6 +7689,30 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
      }
    }
  
@@ -6638,7 +6913,7 @@ index 24abe85a..8fa6ad5d 100644
    // Write the new descriptor sets.
  
    // Consecutive bindings updated via a single VkWriteDescriptorSet must have
-@@ -7082,9 +7699,9 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+@@ -7082,9 +7733,9 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
        constants_transient_descriptors_free_.pop_back();
      } else {
        VkDescriptorPoolSize constants_descriptor_count;
@@ -6650,7 +6925,7 @@ index 24abe85a..8fa6ad5d 100644
            descriptor_set_layout_constants_, &constants_descriptor_count, 1);
        if (constants_descriptor_set == VK_NULL_HANDLE) {
          return false;
-@@ -7101,9 +7718,9 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+@@ -7101,9 +7752,9 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
        write_constants.dstBinding = i;
        write_constants.dstArrayElement = 0;
        write_constants.descriptorCount = 1;
@@ -6662,7 +6937,7 @@ index 24abe85a..8fa6ad5d 100644
        write_constants.pTexelBufferView = nullptr;
      }
      write_descriptor_set_bits |= UINT32_C(1) << SpirvShaderTranslator::kDescriptorSetConstants;
-@@ -7167,11 +7784,16 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
+@@ -7167,11 +7818,16 @@ bool VulkanCommandProcessor::UpdateBindings(const VulkanShader* vertex_shader,
    while (rex::bit_scan_forward(descriptor_sets_remaining, &descriptor_set_index)) {
      uint32_t descriptor_set_mask_tzcnt =
          rex::tzcnt(~(descriptor_sets_remaining | ((UINT32_C(1) << descriptor_set_index) - 1)));
@@ -8090,7 +8365,7 @@ index 76cc8776..c65804cc 100644
        if (unprotect_page) {
          if (unprotect_system_page_first == UINT32_MAX) {
 diff --git a/src/system/xthread.cpp b/src/system/xthread.cpp
-index 77bce256..ff2dcc3c 100644
+index 77bce256..9ce05a98 100644
 --- a/src/system/xthread.cpp
 +++ b/src/system/xthread.cpp
 @@ -1,3 +1,4 @@
@@ -8124,7 +8399,20 @@ index 77bce256..ff2dcc3c 100644
      // Execute user code.
      current_xthread_tls_ = this;
      running_ = true;
-@@ -938,7 +947,7 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
+@@ -467,7 +476,12 @@ X_STATUS XThread::Create() {
+ 
+   // Set the thread name based on host ID (for easier debugging).
+   if (thread_name_.empty()) {
++#if REX_PLATFORM_PS5
++    // The guest entry point: the same in every run, unlike the host's thread address.
++    set_name(fmt::format("Guest_{:08X}", creation_params_.start_address));
++#else
+     set_name(fmt::format("XThread{:04X}", thread_->system_id()));
++#endif
+   }
+ 
+   if (creation_params_.creation_flags & 0x60) {
+@@ -938,7 +952,7 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
      *out_suspend_count = previous_suspend_count;
    }
    return thread_->Resume(&unused_host_suspend_count) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
@@ -8133,7 +8421,7 @@ index 77bce256..ff2dcc3c 100644
    bool should_resume_host = false;
    {
      std::lock_guard<std::mutex> lock(suspend_mutex_);
-@@ -986,7 +995,7 @@ X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
+@@ -986,7 +1000,7 @@ X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
    return thread_->Suspend(&unused_host_suspend_count) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
  }
  
@@ -8142,7 +8430,7 @@ index 77bce256..ff2dcc3c 100644
  uint32_t XThread::SelfSuspend() {
    auto guest_thread = guest_object<X_KTHREAD>();
    std::unique_lock<std::mutex> lock(suspend_mutex_);
-@@ -1391,7 +1400,7 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state, stream::ByteStre
+@@ -1391,7 +1405,7 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state, stream::ByteStre
  
      rex::thread::Thread::CreationParameters params;
      params.create_suspended = true;  // Not done restoring yet.
